@@ -1,0 +1,135 @@
+name: Audit the BBEH Docker evidence
+on:
+  push:
+    branches: [bbeh-evidence]
+    paths: ['.github/workflows/bbeh-report.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  report:
+    if: github.repository == 'shibo769/adapters' && github.ref == 'refs/heads/bbeh-evidence'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RUN_ID: "49146001713"
+      REVISION: "46730d47a7f81f738a9ace93b7399e4d96545caa"
+      SOURCE: "0424c608ca8367ed6c742e482c0147e266139ecf"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: "0424c608ca8367ed6c742e482c0147e266139ecf"
+      - name: Download the original job archive from the pinned run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json headSha,conclusion,url > run.json
+          cat run.json
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "bbeh-oracle-$RUN_ID-1"
+          gh run download 49146837556 --repo "$GITHUB_REPOSITORY" --name bbeh-nop-49146837556-1
+          mkdir -p negative
+          tar -xzf negative-evidence.tar.gz -C negative
+          sha256sum bbeh-evidence.tar.gz
+          tar -xzf bbeh-evidence.tar.gz
+      - name: Verify the raw receipts and compare to regenerated tasks
+        run: |
+          set -euo pipefail
+          PYTHONPATH=src/bbeh/src python3 -m bbeh.main --output-dir tasks
+          cat > check.py <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          def read(path):
+              return json.loads(path.read_text())
+          def sha(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+          run = read(Path("run.json"))
+          root = Path("evidence")
+          jobs = root / "jobs" / "bbeh"
+          job = read(jobs / "result.json")
+          source = (root / "revision.txt").read_text().strip()
+          assert run["headSha"] == source == os.environ["REVISION"]
+          inventory = read(root / "tasks.json")
+          print("BBEH Mini     Harbor 0.28.0     Docker     oracle")
+          print(run["url"])
+          print("Trial revision   ", source)
+          print("Adapter checked  ", os.environ["SOURCE"])
+          stats = job["stats"]
+          print()
+          print("Scheduled", job["n_total_trials"], "  Completed", stats["n_completed_trials"],
+                "  Errors", stats["n_errored_trials"], "  Retries", stats.get("n_retries", 0))
+          records = {}
+          for p in sorted(jobs.glob("*/result.json")):
+              trial = read(p)
+              name = trial["task_name"]
+              assert name in inventory and name not in records
+              folder = inventory[name]["folder"]
+              assert name == "google-deepmind/" + folder
+              task = Path("tasks") / folder
+              assert sha(task / "task.toml") == inventory[name]["task_toml_sha256"]
+              receipt = p.parent / "verifier" / "reward.txt"
+              answer = p.parent / "artifacts" / "workspace" / "answer.txt"
+              score = trial["verifier_result"]["rewards"]["reward"]
+              assert trial["agent_info"]["name"] == "oracle"
+              assert trial["finished_at"] and trial.get("exception_info") is None
+              assert trial["verifier_environment_mode"] == "separate"
+              assert trial["reward_valid"] is True
+              assert sha(answer) == sha(task / "tests" / "target.txt")
+              assert float(receipt.read_text()) == score
+              records[name] = dict(score=score, trial=trial["trial_name"], receipt=sha(receipt), result=sha(p))
+          assert set(inventory) == set(records) and len(records) == job["n_total_trials"] == 460
+          assert stats["n_completed_trials"] == len(records) and stats["n_errored_trials"] == 0
+          assert stats.get("n_retries", 0) == 0
+          n = len(records)
+          passed = sum(x["score"] == 1 for x in records.values())
+          mean = sum(x["score"] for x in records.values()) / n
+          print(f"Full reward       {passed}/{n} ({passed/n:.2%})")
+          print(f"Mean reward       {mean:.4f}")
+          print(f"Separate verifiers, answer files and raw receipts verified for {n} unique tasks.")
+          assert passed == n and mean == 1
+          neg = Path("negative/evidence")
+          expected = {"google-deepmind/" + k for k in read(neg / "ids.json")}
+          seen = set()
+          for p in sorted((neg/"jobs"/"bbeh").glob("*/result.json")):
+              trial = read(p)
+              name = trial["task_name"]
+              assert name in records and name not in seen
+              assert trial["agent_info"]["name"] == "nop" and trial.get("exception_info") is None
+              assert trial["reward_valid"] is True and trial["verifier_result"]["rewards"]["reward"] == 0
+              assert float((p.parent/"verifier"/"reward.txt").read_text()) == 0
+              seen.add(name)
+          assert seen == expected and len(seen) == 46
+          print(f"Negative control  {len(seen)}/{len(expected)} nop trials scored zero (run 49146837556).")
+          result = dict(run=run, adapter=os.environ["SOURCE"], archive_sha256=sha(Path("bbeh-evidence.tar.gz")),
+                        total_trials=n, full_reward=passed, mean_reward=mean, errors=stats["n_errored_trials"],
+                        negative_run=49146837556, negative_zero_scores=len(seen), records=records)
+          Path("receipts.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+          print("Archive SHA-256  ", result["archive_sha256"])
+          PY
+          python3 check.py
+      - name: Capture the audit in a dedicated CI terminal
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends xterm xvfb xauth x11-apps imagemagick fonts-dejavu-core
+          cat > show.sh <<'SH'
+          set -euo pipefail
+          printf '$ python3 check.py\n'
+          python3 check.py
+          sleep 1
+          xwd -silent -id "$WINDOWID" > screen.xwd
+          SH
+          xvfb-run -a -s "-screen 0 1536x800x24" xterm -fa 'DejaVu Sans Mono' -fs 13 -geometry 98x15+0+0 -bg '#111922' -fg '#F7FAFF' -e bash show.sh
+          convert screen.xwd -colors 96 PNG8:oracle.png
+          identify oracle.png
+          sha256sum oracle.png
+          base64 -w 640 oracle.png | sed 's/^/BBEH_PNG /'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bbeh-audit
+          path: |
+            oracle.png
+            receipts.json
+          if-no-files-found: error
+          retention-days: 30
