@@ -1,0 +1,106 @@
+name: BBEH Mini negative control
+
+on:
+  push:
+    branches: [bbeh-checks]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'shibo769/adapters' && github.ref == 'refs/heads/bbeh-checks'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      HARBOR_TELEMETRY: "0"
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      UV_PYTHON: "3.12"
+      UV_PYTHON_DOWNLOADS: never
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - name: Install the local Docker runner
+        run: |
+          set -euo pipefail
+          mkdir -p evidence/jobs
+          git rev-parse HEAD > evidence/revision.txt
+          python -m pip install --disable-pip-version-check uv==0.11.18
+          uv venv "$RUNNER_TEMP/harbor"
+          uv pip install --python "$RUNNER_TEMP/harbor/bin/python" harbor==0.28.0
+          uv pip freeze --python "$RUNNER_TEMP/harbor/bin/python" > evidence/runner-freeze.txt
+          "$RUNNER_TEMP/harbor/bin/harbor" --version
+          docker version > evidence/docker.txt
+          docker compose version >> evidence/docker.txt
+          docker pull python:3.12-slim | tee evidence/image.txt
+      - name: Verify the pinned source, run unit tests and generate the fixed subset
+        run: |
+          set -euo pipefail
+          export BBEH_SOURCE_DIR="$RUNNER_TEMP/upstream"
+          cd src/bbeh
+          uv run --locked python - <<'PY'
+          from bbeh.adapter import HASHES, fetch
+          import os
+          from pathlib import Path
+          for key in HASHES:
+              dest = Path(os.environ['BBEH_SOURCE_DIR']) / key
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              dest.write_bytes(fetch(key, None))
+          PY
+          uv run --locked python -m unittest discover -s tests -v
+          uv run --locked bbeh --source-dir "$BBEH_SOURCE_DIR" --split parity --output-dir "$RUNNER_TEMP/bbeh"
+          uv run --locked bbeh --split parity --list-ids > "$GITHUB_WORKSPACE/evidence/ids.json"
+      - name: Check that a no-op agent gets no credit across all 23 families
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/harbor/bin/harbor" run --yes --env docker --agent nop \
+            --path "$RUNNER_TEMP/bbeh" --n-concurrent 6 --max-retries 0 \
+            --jobs-dir "$PWD/evidence/jobs" --job-name bbeh --quiet \
+            2>&1 | tee evidence/harbor.log
+      - name: Inspect the negative controls
+        if: always()
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import json, os
+          root = Path("evidence")
+          expected = {"google-deepmind/" + x for x in json.loads((root / "ids.json").read_text())}
+          assert len(expected) == 46
+          observed = set()
+          issues = []
+          for file in sorted((root / "jobs" / "bbeh").glob("*/result.json")):
+              record = json.loads(file.read_text())
+              name = record["task_name"]
+              assert name not in observed
+              observed.add(name)
+              reward = ((record.get("verifier_result") or {}).get("rewards") or {}).get("reward")
+              if (record["agent_info"]["name"] != "nop" or record.get("exception_info") is not None or
+                      record.get("reward_valid") is not True or reward != 0 or
+                      record.get("verifier_environment_mode") != "separate"):
+                  issues.append((name, reward, (record.get("exception_info") or {}).get("exception_type")))
+          print("Unexpected results", issues[:5])
+          print("Observed", len(observed), "trials")
+          assert observed == expected and not issues
+          report = "BBEH Mini nop control: 46/46 valid trials, zero rewards in all 23 task families."
+          print(report)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print(report, file=out)
+          PY
+      - name: Collect the original job, trial logs, verdicts and artifacts
+        if: always()
+        run: tar -czf negative-evidence.tar.gz evidence/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: bbeh-nop-${{ github.run_id }}-${{ github.run_attempt }}
+          path: negative-evidence.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
