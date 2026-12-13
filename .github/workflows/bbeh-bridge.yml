@@ -1,0 +1,52 @@
+name: Check the standalone BBEH runner
+on:
+  push:
+    branches: [bbeh-upstream]
+    paths: ['upstream-parity/**', '.github/workflows/bbeh-bridge.yml']
+permissions:
+  contents: read
+jobs:
+  offline:
+    if: github.repository == 'shibo769/adapters' && github.ref == 'refs/heads/bbeh-upstream'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check input identity without using any model
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$PWD/src/bbeh/src:$PWD/upstream-parity"
+          python3 - <<'PY'
+          from bbeh.adapter import HASHES, fetch, BBEHAdapter, select
+          from pathlib import Path
+          import run_mini
+          from hashlib import sha256
+          from urllib.request import urlopen
+          import re
+          root = Path('raw')
+          for key in HASHES:
+              dest=root/key
+              dest.parent.mkdir(parents=True,exist_ok=True)
+              dest.write_bytes(fetch(key,None))
+          rows, grade = run_mini.source(root)
+          generated = Path('generated')
+          ids = BBEHAdapter(generated,root).run()
+          assert len(ids) == 460
+          assert [i for i,slug in select("parity").values()] == run_mini.selected()
+          for task,row in zip(ids,rows,strict=True):
+              md=(generated/task/'instruction.md').read_text()
+              assert not re.match(r"^(<!--.*canary.*-->|#.*canary.*)$", md.split("\n")[0].strip(),re.I)
+              assert md.lstrip("\n")==run_mini.prompt(row)
+              assert grade(row['target'],row['target'])
+          print("460 matching prompts, 46 matching IDs and 460 upstream references accepted.")
+          PY
+          python3 upstream-parity/run_mini.py --source-dir raw --smoke
+      - name: Build a clean OpenHands image with no benchmark data or credentials
+        run: docker build --progress=plain -t bbeh-openhands:0.56.0 - < upstream-parity/Dockerfile
+      - name: Verify the agent entry point with networking disabled
+        run: |
+          set -euo pipefail
+          docker run --rm --network none bbeh-openhands:0.56.0 /opt/openhands-venv/bin/python -m openhands.core.main --version
+          docker run --rm --network none bbeh-openhands:0.56.0 /opt/openhands-venv/bin/python -c "import importlib.metadata as md; assert md.version('openhands-ai') == '0.56.0'"
