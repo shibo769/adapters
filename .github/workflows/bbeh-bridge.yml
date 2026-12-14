@@ -114,6 +114,13 @@ jobs:
           trial = json.loads(path.read_bytes())
           if trial.get("exception_info"):
               print(trial["exception_info"]["exception_message"][:900])
+          info = trial["agent_info"]
+          cfg = trial["config"]["agent"]
+          print("Fixture identity", info["name"], repr(info["version"])[-250:], cfg["model_name"], cfg.get("kwargs", {}))
+          logs = path.parent / "agent"
+          import run_mini
+          print("Fixture state", run_mini.check_events(logs / "sessions", PROMPT))
+          run_mini.check_native_call(logs / "completions", MODEL)
           audit_harbor(path, trial, PROMPT, MODEL)
           assert trial["verifier_result"]["rewards"]["reward"] == 0
           print("Both launchers verified with the same synthetic prompt. No BBEH scores produced.")

@@ -63,6 +63,13 @@ class AuditTests(unittest.TestCase):
     def test_valid_disagreement(self):
         self.assertEqual(self.check(), 1)
 
+    def test_version_output_with_dependency_warning(self):
+        self.trial["agent_info"]["version"] = "warning\nOpenHands version: 0.56.0"
+        self.assertEqual(self.check(), 1)
+        self.trial["agent_info"]["version"] += "1"
+        with self.assertRaisesRegex(ValueError, "version"):
+            self.check()
+
     def test_refusal_without_answer_counts_as_zero(self):
         logs(self.orig, "rejected")
         self.record.update(agent_state="rejected", answer=None, score=0)

@@ -36,10 +36,15 @@ def audit_harbor(path, trial, instruction, model):
     config = trial["config"]
     agent = config["agent"]
     options = agent.get("kwargs", {})
-    version = info["version"].removeprefix("OpenHands version: ").strip()
-    if (info["name"] != "openhands" or version != mini.VERSION
-            or agent["model_name"] != model or options.get("disable_tool_calls", False)):
+    # Docker may combine dependency warnings with CLI --version output.
+    # Also verify the package version written inside the actual session below.
+    lines = info["version"].strip().splitlines()
+    if not lines or lines[-1].strip() not in (mini.VERSION, f"OpenHands version: {mini.VERSION}"):
+        raise ValueError(f"Harbor agent version mismatch in {path}")
+    if info["name"] != "openhands" or options.get("disable_tool_calls", False):
         raise ValueError(f"Harbor agent configuration mismatch in {path}")
+    if agent["model_name"] != model:
+        raise ValueError(f"Harbor model mismatch in {path}")
     # The baseline uses OpenHands defaults. Custom sampling/iteration overrides
     # require explicitly matching changes on both sides before running.
     if any(options.get(k) is not None for k in (
