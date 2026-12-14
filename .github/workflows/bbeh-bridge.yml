@@ -50,3 +50,8 @@ jobs:
           set -euo pipefail
           docker run --rm --network none bbeh-openhands:0.56.0 /opt/openhands-venv/bin/python -m openhands.core.main --version
           docker run --rm --network none bbeh-openhands:0.56.0 /opt/openhands-venv/bin/python -c "import importlib.metadata as md; assert md.version('openhands-ai') == '0.56.0'"
+      - name: Exercise native tool calls and state recording against a loopback fixture
+        run: |
+          docker run --rm --network none --cpus=1 --memory=2048m \
+            --mount type=bind,src="$PWD/upstream-parity",dst=/checks,readonly \
+            bbeh-openhands:0.56.0 /opt/openhands-venv/bin/python /checks/offline_fixture.py

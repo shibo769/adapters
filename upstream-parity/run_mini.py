@@ -4,6 +4,7 @@ The default mode only inspects the upstream inputs. Use --run with a separate
 output directory for each approved repetition. It requires the companion image
 and LLM_MODEL, LLM_BASE_URL and LLM_API_KEY in the parent environment.
 The model never receives the dataset, reference answers or scorer as mounts.
+Keep raw session logs private. Audit both sides with audit_pairs.py before scoring.
 """
 
 import argparse
@@ -66,6 +67,44 @@ def prompt(row):
     return row["input"].lstrip("\n") + SUFFIX
 
 
+def check_events(sessions, instruction):
+    """The OpenHands CLI can exit successfully even on a controller error."""
+    session_dirs = [d for d in sessions.iterdir() if d.is_dir()]
+    if len(session_dirs) != 1:
+        raise ValueError(f"Expected one OpenHands session in {sessions}")
+    events = (session_dirs[0] / "events").glob("*.json")
+    first_message = state = version = None
+    for path in sorted(events, key=lambda p: int(p.stem)):
+        event = json.loads(path.read_bytes())
+        if event.get("source") == "user" and event.get("action") == "message":
+            if first_message is None:
+                first_message = event["args"]["content"]
+        if event.get("observation") == "agent_state_changed":
+            state = event["extras"]["agent_state"]
+        if event.get("action") == "system":
+            version = event["args"]["openhands_version"]
+    if version != VERSION:
+        raise ValueError(f"Missing or incorrect OpenHands version in {sessions}")
+    if first_message != instruction:
+        raise ValueError(f"Missing or mismatched initial prompt in {sessions}")
+    # An explicit model refusal is a valid attempt. Preserve missing answers
+    # as null so the ordinary evaluator records a zero. Never retry here.
+    if state not in ("finished", "rejected"):
+        raise ValueError(f"Unresolved OpenHands state {state!r} in {sessions}")
+    return state
+
+
+def check_native_call(completions, model):
+    """Inspect the first real request, never print or export raw request data."""
+    files = sorted(completions.glob("*.json"), key=lambda p: float(p.stem.rsplit("-", 1)[1]))
+    if not files or not files[0].stem.startswith(model.replace("/", "__") + "-"):
+        raise ValueError(f"Missing or mismatched model completion in {completions}")
+    first = json.loads(files[0].read_bytes())
+    if (not first["kwargs"].get("tools") or "fncall_messages" in first
+            or "fncall_response" in first):
+        raise ValueError(f"Expected native tool calling in {completions}")
+
+
 def run_agent(instruction, image, logs):
     for key in ("LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"):
         if not os.getenv(key):
@@ -74,6 +113,7 @@ def run_agent(instruction, image, logs):
     logs.mkdir(parents=True)
     docker = ["docker", "run", "-d", "--name", name, "--cpus=1", "--memory=2048m",
               "--env", "LLM_API_KEY", "--env", "LLM_BASE_URL", "--env", "LLM_MODEL",
+              "--env", "LLM_NATIVE_TOOL_CALLING=true",
               image, "sleep", "1200"]
     subprocess.run(docker, check=True, stdout=subprocess.DEVNULL)
     try:
@@ -83,6 +123,11 @@ def run_agent(instruction, image, logs):
                  "openhands.core.main", f"--task={instruction}"],
                 check=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=900,
             )
+        for folder in ("sessions", "completions"):
+            subprocess.run(["docker", "cp", f"{name}:/logs/agent/{folder}",
+                            str(logs / folder)], check=True, timeout=30)
+        state = check_events(logs / "sessions", instruction)
+        check_native_call(logs / "completions", os.environ["LLM_MODEL"])
         answer = json.loads(subprocess.check_output(
             ["docker", "exec", name, "python", "-I", "-c", READ_OUTPUT], timeout=30,
         ))
@@ -90,7 +135,7 @@ def run_agent(instruction, image, logs):
             raise ValueError("Unexpected answer format")
         subprocess.run(["docker", "cp", f"{name}:/logs/agent/openhands.trajectory.json",
                         str(logs / "trajectory.json")], check=True, timeout=30)
-        return answer
+        return answer, state
     finally:
         subprocess.run(["docker", "rm", "-f", name], check=True, stdout=subprocess.DEVNULL)
 
@@ -117,8 +162,9 @@ def main():
         if not args.run:
             print(key, digest)
             continue
-        answer = run_agent(instruction, args.image, args.output_dir / "logs" / key)
+        answer, state = run_agent(instruction, args.image, args.output_dir / "logs" / key)
         result = dict(completed=True, task_id=key, answer=answer, prompt_sha256=digest,
+                      agent_state=state, native_tool_calling=True,
                       score=int(answer is not None and evaluate(answer, row["target"])),
                       model=os.environ["LLM_MODEL"], agent="openhands", version=VERSION, timeout_sec=900)
         (args.output_dir / f"{key}.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
