@@ -73,6 +73,8 @@ jobs:
           python -m pip install --disable-pip-version-check uv==0.11.18
           uv venv "$RUNNER_TEMP/harbor"
           uv pip install --python "$RUNNER_TEMP/harbor/bin/python" harbor==0.28.0
+          # Only synthetic inputs and a hard-coded dummy key are used in this job.
+          trap 'for f in standalone/openhands.txt jobs/offline/*/agent/openhands.txt jobs/offline/*/exception.txt; do if test -f "$f"; then tail -25 "$f"; fi; done' ERR
           cp -r generated/bbeh-mini-0164 fixture
           python - <<'PY'
           from pathlib import Path

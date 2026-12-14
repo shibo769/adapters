@@ -99,10 +99,13 @@ def check_native_call(completions, model):
     files = sorted(completions.glob("*.json"), key=lambda p: float(p.stem.rsplit("-", 1)[1]))
     if not files or files[0].stem.rsplit("-", 1)[0] != model.replace("/", "__"):
         raise ValueError(f"Missing or mismatched model completion in {completions}")
-    first = json.loads(files[0].read_bytes())
+    raw = files[0].read_bytes()
+    first = json.loads(raw)
     if (not first["kwargs"].get("tools") or "fncall_messages" in first
             or "fncall_response" in first):
         raise ValueError(f"Expected native tool calling in {completions}")
+    # Includes the request timestamp, so identical answers are still valid.
+    return hashlib.sha256(raw).digest()
 
 
 def run_agent(instruction, image, logs, *, offline=False):

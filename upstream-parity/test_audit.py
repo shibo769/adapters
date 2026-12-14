@@ -1,6 +1,7 @@
 """Synthetic receipts only. No network, credentials, model or benchmark needed."""
 
 import hashlib
+import itertools
 import json
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ MODEL = "openai/test-model"
 ROW = {"input": "\nCheck 'π'\n", "target": "42"}
 PROMPT = mini.prompt(ROW)
 KEY = "bbeh-mini-0001"
+TIMESTAMPS = itertools.count(1)
 
 
 def save(path, data):
@@ -28,7 +30,8 @@ def logs(root, state="finished", prompt=PROMPT):
     for i, value in [(2, "running"), (10, state)]:
         save(events / f"{i}.json", {"source": "environment", "observation": "agent_state_changed",
                                      "extras": {"agent_state": value}})
-    save(root / "completions" / "openai__test-model-1.2.json", {"kwargs": {"tools": ["finish"]}})
+    save(root / "completions" / "openai__test-model-1.2.json",
+         {"kwargs": {"tools": ["finish"]}, "timestamp": next(TIMESTAMPS)})
 
 
 class AuditTests(unittest.TestCase):
@@ -107,6 +110,12 @@ class AuditTests(unittest.TestCase):
     def test_repeated_directories(self):
         with self.assertRaisesRegex(ValueError, "distinct"):
             audit_pairs.audit([(self.raw, self.job)] * 3, None, MODEL, False)
+
+    def test_copied_receipt(self):
+        file = Path("completions") / "openai__test-model-1.2.json"
+        (self.agent / file).write_bytes((self.orig / file).read_bytes())
+        with self.assertRaisesRegex(ValueError, "Reused completion"):
+            self.check()
 
 
 if __name__ == "__main__":

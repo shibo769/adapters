@@ -62,7 +62,8 @@ def main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--serve"]:
+    # Docker appends each launcher's keep-alive command to the entrypoint.
+    if sys.argv[1:2] == ["--serve"]:
         HTTPServer(("127.0.0.1", 18765), Fixture).serve_forever()
     else:
         main()

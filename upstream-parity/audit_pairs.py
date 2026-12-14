@@ -17,7 +17,7 @@ def audit_original(root, key, instruction, target, evaluate, model):
     record = json.loads((root / f"{key}.json").read_bytes())
     logs = root / "logs" / key
     state = mini.check_events(logs / "sessions", instruction)
-    mini.check_native_call(logs / "completions", model)
+    fingerprint = mini.check_native_call(logs / "completions", model)
     answer = record["answer"]
     if answer is not None and not isinstance(answer, str):
         raise ValueError(f"Invalid answer type for {key}")
@@ -28,6 +28,7 @@ def audit_original(root, key, instruction, target, evaluate, model):
     for field, value in expected.items():
         if type(record[field]) is not type(value) or record[field] != value:
             raise ValueError(f"Original {field} mismatch for {key}")
+    return fingerprint
 
 
 def audit_harbor(path, trial, instruction, model):
@@ -61,7 +62,7 @@ def audit_harbor(path, trial, instruction, model):
         raise ValueError(f"Invalid Harbor reward in {path}")
     logs = path.parent / "agent"
     mini.check_events(logs / "sessions", instruction)
-    mini.check_native_call(logs / "completions", model)
+    return mini.check_native_call(logs / "completions", model)
 
 
 def audit(pairs, source, model, smoke):
@@ -73,6 +74,7 @@ def audit(pairs, source, model, smoke):
     ids = mini.selected()[:5] if smoke else mini.selected()
     tasks = {f"bbeh-mini-{i:04d}": rows[i - 1] for i in ids}
     trial_ids = set()
+    fingerprints = set()
     for original, job in pairs:
         if {p.stem for p in original.glob("*.json")} != tasks.keys():
             raise ValueError(f"Wrong original task set in {original}")
@@ -87,8 +89,11 @@ def audit(pairs, source, model, smoke):
             trial_ids.add(trial["id"])
             row = tasks[key]
             instruction = mini.prompt(row)
-            audit_original(original, key, instruction, row["target"], evaluate, model)
-            audit_harbor(path, trial, instruction, model)
+            left = audit_original(original, key, instruction, row["target"], evaluate, model)
+            right = audit_harbor(path, trial, instruction, model)
+            if left == right or left in fingerprints or right in fingerprints:
+                raise ValueError(f"Reused completion receipt for {key}")
+            fingerprints.update((left, right))
         if seen != tasks.keys():
             raise ValueError(f"Missing Harbor trials in {job}")
     return len(trial_ids)
