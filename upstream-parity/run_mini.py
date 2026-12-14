@@ -79,7 +79,7 @@ def check_events(sessions, instruction):
         if event.get("source") == "user" and event.get("action") == "message":
             if first_message is None:
                 first_message = event["args"]["content"]
-        if event.get("observation") == "agent_state_changed":
+        if event.get("source") == "environment" and event.get("observation") == "agent_state_changed":
             state = event["extras"]["agent_state"]
         if event.get("action") == "system":
             version = event["args"]["openhands_version"]
@@ -97,7 +97,7 @@ def check_events(sessions, instruction):
 def check_native_call(completions, model):
     """Inspect the first real request, never print or export raw request data."""
     files = sorted(completions.glob("*.json"), key=lambda p: float(p.stem.rsplit("-", 1)[1]))
-    if not files or not files[0].stem.startswith(model.replace("/", "__") + "-"):
+    if not files or files[0].stem.rsplit("-", 1)[0] != model.replace("/", "__"):
         raise ValueError(f"Missing or mismatched model completion in {completions}")
     first = json.loads(files[0].read_bytes())
     if (not first["kwargs"].get("tools") or "fncall_messages" in first
@@ -105,13 +105,14 @@ def check_native_call(completions, model):
         raise ValueError(f"Expected native tool calling in {completions}")
 
 
-def run_agent(instruction, image, logs):
+def run_agent(instruction, image, logs, *, offline=False):
     for key in ("LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"):
         if not os.getenv(key):
             raise ValueError(f"Missing {key}")
     name = "bbeh-mini-" + uuid.uuid4().hex
     logs.mkdir(parents=True)
     docker = ["docker", "run", "-d", "--name", name, "--cpus=1", "--memory=2048m",
+              *(["--network=none"] if offline else []),
               "--env", "LLM_API_KEY", "--env", "LLM_BASE_URL", "--env", "LLM_MODEL",
               "--env", "LLM_NATIVE_TOOL_CALLING=true",
               image, "sleep", "1200"]

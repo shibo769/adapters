@@ -14,6 +14,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Test incomplete trials, refusals and configuration drift
+        run: python3 -m unittest discover -s upstream-parity -p test_audit.py -v
       - name: Check input identity without using any model
         run: |
           set -euo pipefail
@@ -55,3 +57,62 @@ jobs:
           docker run --rm --network none --cpus=1 --memory=2048m \
             --mount type=bind,src="$PWD/upstream-parity",dst=/checks,readonly \
             bbeh-openhands:0.56.0 /opt/openhands-venv/bin/python /checks/offline_fixture.py
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - name: Run one synthetic prompt through both launchers in isolated containers
+        env:
+          HARBOR_TELEMETRY: "0"
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
+          LLM_MODEL: openai/gpt-4o-mini
+          LLM_API_KEY: offline-fixture
+          LLM_BASE_URL: http://127.0.0.1:18765/v1
+          PYTHONPATH: upstream-parity
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check uv==0.11.18
+          uv venv "$RUNNER_TEMP/harbor"
+          uv pip install --python "$RUNNER_TEMP/harbor/bin/python" harbor==0.28.0
+          cp -r generated/bbeh-mini-0164 fixture
+          python - <<'PY'
+          from pathlib import Path
+          from shutil import copy
+          from offline_fixture import PROMPT
+          root = Path("fixture")
+          (root/"instruction.md").write_text(PROMPT)
+          toml = root/"task.toml"
+          toml.write_text(toml.read_text().replace("[environment]","[environment]\nnetwork_mode = \"no-network\""))
+          env = root/"environment"
+          for filename in ["offline_fixture.py","run_mini.py"]:
+              copy(Path("upstream-parity")/filename,env)
+          (env/"Dockerfile").write_text("""FROM bbeh-openhands:0.56.0
+          COPY offline_fixture.py run_mini.py /check/
+          ENTRYPOINT ["python", "/check/offline_fixture.py", "--serve"]
+          """)
+          PY
+          docker build -t bbeh-fixture:offline fixture/environment
+          python - <<'PY'
+          from pathlib import Path
+          from offline_fixture import PROMPT
+          from run_mini import run_agent
+          answer, state = run_agent(PROMPT, "bbeh-fixture:offline", Path("standalone"), offline=True)
+          assert answer is None and state == "finished"
+          print("Standalone launcher passed the offline fixture.")
+          PY
+          "$RUNNER_TEMP/harbor/bin/harbor" run --yes --env docker --agent openhands \
+            --agent-kwarg skip_install=true --model "$LLM_MODEL" --api-key-name LLM_API_KEY \
+            --base-url "$LLM_BASE_URL" --path fixture --n-concurrent 1 --max-retries 0 \
+            --jobs-dir "$PWD/jobs" --job-name offline --quiet
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          from offline_fixture import PROMPT, MODEL
+          from audit_pairs import audit_harbor
+          path, = Path("jobs/offline").glob("*/result.json")
+          trial = json.loads(path.read_bytes())
+          if trial.get("exception_info"):
+              print(trial["exception_info"]["exception_message"][:900])
+          audit_harbor(path, trial, PROMPT, MODEL)
+          assert trial["verifier_result"]["rewards"]["reward"] == 0
+          print("Both launchers verified with the same synthetic prompt. No BBEH scores produced.")
+          PY

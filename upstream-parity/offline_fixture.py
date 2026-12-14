@@ -62,4 +62,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--serve"]:
+        HTTPServer(("127.0.0.1", 18765), Fixture).serve_forever()
+    else:
+        main()
