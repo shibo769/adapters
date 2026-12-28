@@ -44,7 +44,9 @@ def audit_original(root, key, instruction, target, evaluate, model):
     answer = record["answer"]
     if answer is not None and not isinstance(answer, str):
         raise ValueError(f"Invalid answer type for {key}")
-    expected = dict(outcome=result, served_model=served_model, reruns=0, task_id=key, agent="openhands", version=mini.VERSION, model=model,
+    retries = mini.rerun_count(root, key, record["run_id"])
+    expected = dict(outcome=result, served_model=served_model, reruns=retries, task_id=key,
+                    agent="openhands", version=mini.VERSION, model=model,
                     prompt_sha256=hashlib.sha256(instruction.encode()).hexdigest(),
                     timeout_sec=900, completed=True, native_tool_calling=True, agent_state=state,
                     score=int(answer is not None and evaluate(answer, target)))
@@ -92,8 +94,9 @@ def audit_harbor(path, trial, instruction, model):
     if type(reward) not in (int, float) or reward not in (0, 1):
         raise ValueError(f"Invalid Harbor reward in {path}")
     logs = path.parent / "agent"
-    mini.check_events(logs / "sessions", instruction)
-    if error is not None and not any((logs / "completions").glob("*.json")):
+    state = mini.check_events(logs / "sessions", instruction)
+    if ((error is not None or state in ("context_limit", "refusal"))
+            and not any((logs / "completions").glob("*.json"))):
         # An interrupted first request has no completion. Keep the graded
         # attempt and check for copied session events instead.
         events = sorted((logs / "sessions").glob("*/events/*.json"))
@@ -139,9 +142,14 @@ def audit(pairs, source, model, smoke, first_pair=False):
             original_id = run_id
             if served:
                 served_models.add(served)
-                if len(served_models) > 1:
-                    raise ValueError("Gateway changed served model across attempts")
             right = audit_harbor(path, trial, instruction, model)
+            for log in (path.parent / "agent" / "completions").glob("*.json"):
+                served = json.loads(log.read_bytes())["response"]["model"]
+                if not isinstance(served, str) or not served.strip():
+                    raise ValueError("Missing served model in a Harbor response")
+                served_models.add(served)
+            if len(served_models) > 1:
+                raise ValueError("Gateway changed served model within or between pairs")
             if left == right or left in fingerprints or right in fingerprints:
                 raise ValueError(f"Reused completion receipt for {key}")
             fingerprints.update((left, right))

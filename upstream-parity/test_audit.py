@@ -36,7 +36,76 @@ def logs(root, state="finished", prompt=PROMPT):
         save(events / f"{i}.json", {"source": "environment", "observation": "agent_state_changed",
                                      "extras": {"agent_state": value}})
     save(root / "completions" / "openai__test-model-1.2.json",
-         {"kwargs": {"tools": ["finish"]}, "timestamp": next(TIMESTAMPS)})
+         {"kwargs": {"tools": ["finish"]}, "timestamp": next(TIMESTAMPS),
+          "response": {"model": "test-model-2026-01-01"}})
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "run"
+
+    def launch(self, agent, *flags, model=MODEL):
+        command = ["run_mini.py", "--run", "--output-dir", str(self.root), *flags]
+        with patch("sys.argv", command), patch.object(mini, "selected", return_value=[1, 2]), \
+                patch.object(mini, "source", return_value=([ROW, ROW], str.__eq__)), \
+                patch.object(mini, "run_agent", side_effect=agent), \
+                patch.dict(os.environ, LLM_API_KEY="dummy", LLM_BASE_URL="https://host/v1", LLM_MODEL=model):
+            mini.main()
+
+    def test_resume_only_failed_infrastructure(self):
+        calls = []
+
+        def agent(prompt, image, path):
+            path.mkdir()
+            calls.append(path.name)
+            (path / "openhands.txt").write_text(str(len(calls)))
+            if len(calls) == 2:
+                raise mini.InfrastructureError("Docker unavailable")
+            if len(calls) == 3:
+                raise inference.RelayError("Gateway unavailable")
+            (path / "exit_code.txt").write_text("124" if len(calls) == 1 else "0")
+            (path / "served_model.txt").write_text("test-model-dated")
+            return "42", "finished"
+
+        with self.assertRaises(mini.InfrastructureError):
+            self.launch(agent)
+        first = self.root / f"{KEY}.json"
+        snapshot = first.read_bytes()
+        self.assertEqual(json.loads(snapshot)["outcome"], "timeout")
+        with self.assertRaisesRegex(ValueError, "configuration"):
+            self.launch(agent, "--resume", model="openai/another")
+        with self.assertRaises(inference.RelayError):
+            self.launch(agent, "--resume")
+        self.launch(agent, "--resume")
+        self.launch(agent, "--resume")
+        second = "bbeh-mini-0002"
+        self.assertEqual(calls, [KEY, second, second, second])
+        self.assertEqual(first.read_bytes(), snapshot)
+        receipt = json.loads((self.root / f"{second}.json").read_bytes())
+        self.assertEqual(receipt["run_id"], json.loads(snapshot)["run_id"])
+        self.assertEqual(receipt["reruns"], 2)
+        self.assertEqual(mini.rerun_count(self.root, second, receipt["run_id"]), 2)
+        for index in (1, 2):
+            log = self.root / "incomplete" / second / str(index) / "openhands.txt"
+            self.assertEqual(log.read_text(), str(index + 1))
+
+    def test_unknown_failure_never_allows_retry(self):
+        def unknown(prompt, image, path):
+            path.mkdir()
+            raise ValueError("Unclassified interruption")
+
+        with self.assertRaisesRegex(ValueError, "Unclassified"):
+            self.launch(unknown)
+        with self.assertRaisesRegex(ValueError, "No verified infrastructure failure"):
+            self.launch(unknown, "--resume")
+
+    def test_bad_model_rejected_before_first_task(self):
+        for model in ["other/test", "openai/", "openai/white space"]:
+            with self.subTest(model=model), self.assertRaisesRegex(ValueError, "LLM_MODEL"):
+                self.launch(self.fail, model=model)
+            self.assertFalse(self.root.exists())
 
 
 class AuditTests(unittest.TestCase):
@@ -82,6 +151,20 @@ class AuditTests(unittest.TestCase):
         with patch.object(mini, "source", return_value=([ROW], str.__eq__)), \
                 patch.object(mini, "selected", return_value=[1]):
             self.assertEqual(audit_pairs.audit(pair, None, MODEL, False, first_pair=True), 1)
+
+    def test_detect_changed_gateway_model_before_scoring(self):
+        save(self.agent / "completions/openai__test-model-1.3.json",
+             {"response": {"model": "different-checkpoint"}})
+        with self.assertRaisesRegex(ValueError, "changed served model"):
+            self.check()
+
+    def test_reruns_match_preserved_attempts(self):
+        self.record.update(reruns=1)
+        with self.assertRaisesRegex(ValueError, "reruns"):
+            self.check()
+        save(self.raw / "incomplete" / KEY / "1" / "infrastructure.json",
+             dict(run_id=self.record["run_id"], task_id=KEY, reason="RelayError"))
+        self.assertEqual(self.check(), 1)
 
     def test_valid_disagreement(self):
         self.assertEqual(self.check(), 1)
@@ -178,6 +261,11 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(args[3]["Authorization"], "Bearer dummy")
             with self.assertRaises(ValueError):
                 inference.forward(url, "openai/other", body, self.orig)
+            reply.status = 503
+            reply.read.return_value = b'unavailable'
+            with self.assertRaises(inference.RelayError):
+                inference.forward(url, MODEL, body, self.orig)
+            reply.read.return_value = b'{}'
             reply.status = 302
             with self.assertRaises(ValueError):
                 inference.forward(url, MODEL, body, self.orig)

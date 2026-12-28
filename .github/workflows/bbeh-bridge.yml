@@ -15,7 +15,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Test incomplete trials, refusals and configuration drift
-        run: python3 -m unittest discover -s upstream-parity -p test_audit.py -v
+        run: python3 -m unittest discover -s upstream-parity -v
       - name: Check input identity without using any model
         run: |
           set -euo pipefail
@@ -98,10 +98,10 @@ jobs:
           import tomllib
           assert tomllib.loads(toml.read_text())["agent"]["network_mode"] == "no-network"
           env = root/"environment"
-          for filename in ["offline_fixture.py","run_mini.py"]:
+          for filename in ["offline_fixture.py","run_mini.py","event_status.py"]:
               copy(Path("upstream-parity")/filename,env)
           (env/"Dockerfile").write_text("""FROM bbeh-openhands:0.56.0
-          COPY offline_fixture.py run_mini.py /check/
+          COPY offline_fixture.py run_mini.py event_status.py /check/
           ENTRYPOINT ["python", "/check/offline_fixture.py", "--serve"]
           """)
           PY
@@ -114,8 +114,10 @@ jobs:
           assert answer is None and state == "finished"
           print("Standalone launcher passed the offline fixture.")
           PY
+          # Exercise the real installed-agent path on the adapter's base image.
+          sed -i 's/^FROM bbeh-openhands:0.56.0/FROM python:3.12-slim\nWORKDIR \/workspace/' fixture/environment/Dockerfile
           "$RUNNER_TEMP/harbor/bin/harbor" run --yes --env docker --agent openhands \
-            --agent-kwarg skip_install=true --agent-kwarg version=0.56.0 --model "$LLM_MODEL" --api-key-name LLM_API_KEY \
+            --agent-kwarg version=0.56.0 --model "$LLM_MODEL" --api-key-name LLM_API_KEY \
             --base-url "$LLM_BASE_URL" --path fixture --n-concurrent 1 --max-retries 0 \
             --jobs-dir "$PWD/jobs" --job-name offline --quiet
           python - <<'PY'

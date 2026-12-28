@@ -15,6 +15,10 @@ import threading
 import uuid
 from urllib.parse import urlsplit
 
+class RelayError(RuntimeError):
+    """An infrastructure failure independent of the submitted answer."""
+
+
 LOCAL = "http://127.0.0.1:18765/v1"
 SERVER = r"""
 import base64, sys
@@ -70,6 +74,10 @@ def forward(url, model, body, logs):
         response = conn.getresponse()
         data = response.read()
         status = response.status
+    # Authentication, rate limits and server outages are infrastructure.
+    # A malformed request or a model/configuration change needs inspection.
+    if status in (401, 408, 429) or 500 <= status <= 599:
+        raise RelayError(f"Inference service returned HTTP {status}")
     payload = json.loads(data)
     error = payload.get("error") or {}
     if status in (400, 413, 422) and error.get("code") in (
@@ -105,7 +113,8 @@ def relay(name, logs):
                 try:
                     status, data = forward(url, model, base64.b64decode(line.strip(), validate=True), logs)
                 except Exception as exc:
-                    errors.append(exc)
+                    # Never expose response bodies, request headers or credentials.
+                    errors.append(isinstance(exc, (RelayError, OSError, http.client.HTTPException)))
                     status, data = 400, b'{"error":{"message":"Inference relay failed"}}'
                 if closed.is_set():
                     return
@@ -114,14 +123,16 @@ def relay(name, logs):
 
         try:
             if proc.stdout.readline().strip() != b"ready":
-                raise RuntimeError("Inference relay did not start")
+                raise RelayError("Inference relay did not start")
             worker = threading.Thread(target=pump, daemon=True)
             worker.start()
             yield
             if errors:
-                raise RuntimeError("Inference relay failed") from errors[0]
+                if all(errors):
+                    raise RelayError("Inference endpoint unavailable")
+                raise ValueError("Inference configuration or response failed validation")
             if not worker.is_alive():
-                raise RuntimeError("Inference relay stopped unexpectedly")
+                raise RelayError("Inference relay stopped unexpectedly")
         finally:
             closed.set()
             proc.kill()
