@@ -1,5 +1,6 @@
 """Offline selection tests plus an opt-in end-to-end check with real upstream data."""
 
+import hashlib
 import json
 import os
 import runpy
@@ -11,7 +12,7 @@ from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
-from bbeh.adapter import BBEHAdapter, fetch, select
+from bbeh.adapter import BBEHAdapter, fetch, instruction, select
 
 
 class SelectionTests(unittest.TestCase):
@@ -35,6 +36,18 @@ class SelectionTests(unittest.TestCase):
             select("parity", ids)
         with self.assertRaises(ValueError):
             select("mini", limit=0)
+
+    def test_published_prompt(self):
+        # One paragraph from the BBEH paper, Appendix C, followed by our file contract.
+        question = "\nWhat is the answer?\n"
+        rendered = instruction(question)
+        self.assertTrue(rendered.startswith(question + "\n\n"))
+        suffix, contract = rendered[len(question) + 2:].split("\n\n")
+        self.assertEqual(
+            hashlib.sha256(suffix.encode()).hexdigest(),
+            "fe994abad29dd035835ba6eab727f695959b50cfc78fa985c8c28de14bf14a93",
+        )
+        self.assertEqual(contract, "Write your final answer to `/workspace/answer.txt` as UTF-8 text.\n")
 
     def test_checksum(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -76,14 +89,20 @@ class UpstreamTests(unittest.TestCase):
                 self.assertEqual(config["artifacts"], ["/workspace/answer.txt"])
                 self.assertEqual(config["verifier"]["environment_mode"], "separate")
                 self.assertEqual([p.name for p in (task / "environment").iterdir()], ["Dockerfile"])
-                instruction = (task / "instruction.md").read_bytes()
-                self.assertEqual(instruction, row["input"].encode() + b"\n\nWrite your final answer to "
-                                 b"`/workspace/answer.txt` as UTF-8 text.\n")
+                self.assertEqual(config["agent"]["network_mode"], "no-network")
+                self.assertEqual(config["verifier"]["environment"]["network_mode"], "no-network")
+                self.assertEqual((task / "instruction.md").read_bytes(), instruction(row["input"]).encode())
                 target = task / "tests/target.txt"
                 solution = task / "solution/target.txt"
                 self.assertEqual(target.read_bytes(), row["target"].encode())
                 self.assertEqual(solution.read_bytes(), target.read_bytes())
                 self.assertEqual(grade(solution, target), 1)
+                if i == 143:
+                    answer = self.root / "answer.txt"
+                    answer.write_text("The answer is: (A)", encoding="utf-8")
+                    self.assertEqual(grade(answer, target), 1)
+                    answer.write_text("The answer is: (A) 1 and 8", encoding="utf-8")
+                    self.assertEqual(grade(answer, target), 0)
                 for response in (missing, wrong, bad):
                     self.assertEqual(grade(response, target), 0)
 
@@ -99,3 +118,4 @@ class UpstreamTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.adapter.run(limit=1, overwrite=True)
         self.assertEqual((task / "notes").read_bytes(), b"mine")
+

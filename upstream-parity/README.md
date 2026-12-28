@@ -1,0 +1,33 @@
+# BBEH Mini standalone OpenHands runner
+
+This driver reads [the pinned DeepMind files](https://github.com/google-deepmind/bbeh/tree/80d12ca916b7158f22293fcf3144f4d3d854d4be) directly and runs OpenHands 0.56.0 without Harbor. The data release supplies an evaluator but no OpenHands harness. For the Harbor side, see [adapter PR 99](https://github.com/harbor-index/adapters/pull/99) and its reproduction instructions. Keep this directory separate from the adapter checkout.
+
+From the root of this branch, with Python 3.11+ and Docker, set `BBEH_SOURCE_DIR` to the path of the pinned DeepMind checkout. The following steps need no model account.
+
+```bash
+python3 -m unittest discover -s upstream-parity -p test_audit.py -v
+python3 upstream-parity/run_mini.py --source-dir "$BBEH_SOURCE_DIR" --smoke
+docker build -t bbeh-openhands:0.56.0 - < upstream-parity/Dockerfile
+python3 upstream-parity/inference_test.py
+```
+
+The dry run prints five task IDs and prompt hashes. Omit `--smoke` to check the 46 IDs. The transport test uses a synthetic response. Neither step measures model performance.
+
+## Paired evaluation
+
+The following commands **use billable inference**. Use them only on an approved endpoint, with `LLM_MODEL` (provider-qualified), `LLM_BASE_URL` (OpenAI-compatible HTTPS base URL) and `LLM_API_KEY` supplied privately to the host. The Docker container runs with networking disabled. A local relay forwards non-streaming chat completions for the configured model only. Retain logs privately. Never publish credentials or raw completions.
+
+```bash
+python3 upstream-parity/run_mini.py --source-dir "$BBEH_SOURCE_DIR" --smoke --run --output-dir raw/smoke
+# Run Harbor on the same five IDs into jobs/smoke before this audit.
+python3 upstream-parity/audit_pairs.py --source-dir "$BBEH_SOURCE_DIR" --model "$LLM_MODEL" --smoke --pair raw/smoke jobs/smoke
+```
+
+Check the served checkpoint, sampling, tools, user and system prompts, limits, outcomes and costs. Then run one full pair (`--run --output-dir raw/1` without `--smoke`, and Harbor job `1`). Inspect that pair before launching pairs 2 and 3. Start each run in a fresh directory. Keep partial receipts and record any infrastructure reruns separately. Agent failures with valid grades stay in the sample.
+
+```bash
+python3 upstream-parity/audit_pairs.py --source-dir "$BBEH_SOURCE_DIR" --model "$LLM_MODEL" \
+  --pair raw/1 jobs/1 --pair raw/2 jobs/2 --pair raw/3 jobs/3
+```
+
+Follow `src/bbeh/scripts/parity.md` in the adapter checkout for run profiles, scoring and comparison. Use paths to the same raw runs throughout.

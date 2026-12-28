@@ -59,6 +59,11 @@ def _template(path: str) -> str:
     return (TEMPLATE / path).read_text(encoding="utf-8")
 
 
+def instruction(question: str) -> str:
+    """Preserve the raw question and append BBEH Appendix C and the artifact contract."""
+    return _template("instruction.md").replace("{input}", question)
+
+
 def _rename(source: Path, target: Path) -> None:
     # On Windows a scanner may briefly hold a newly written file open.
     for attempt in range(6):
@@ -98,7 +103,7 @@ class BBEHAdapter:
             config = _template("task.toml").replace("{task_id}", task_id).replace("{family}", family)
             files = {
                 **common,
-                "instruction.md": _template("instruction.md").replace("{input}", example["input"]).encode(),
+                "instruction.md": instruction(example["input"]).encode(),
                 "task.toml": config.encode(),
                 "solution/target.txt": target,
                 "tests/target.txt": target,

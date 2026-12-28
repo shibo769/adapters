@@ -9,26 +9,48 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from uuid import UUID
 
 import run_mini as mini
+
+
+# Harbor 0.29 agent errors with a valid, non-retryable reward.
+GRADED_AGENT_ERRORS = {
+    "AgentTimeoutError", "ContextWindowExceededError", "ContextLengthExceededError",
+    "OutputTokenExceededError", "OutputLengthExceededError", "NonZeroAgentExitCodeError",
+    "AgentSafetyRefusalError", "ContentPolicyViolationError",
+}
+
+
+def execution_id(value):
+    parsed = UUID(value)
+    if parsed.version != 4 or str(parsed) != value:
+        raise ValueError("Expected a canonical execution UUID4")
+    return value
 
 
 def audit_original(root, key, instruction, target, evaluate, model):
     record = json.loads((root / f"{key}.json").read_bytes())
     logs = root / "logs" / key
     state = mini.check_events(logs / "sessions", instruction)
-    fingerprint = mini.check_native_call(logs / "completions", model)
+    exit_code = int((logs / "exit_code.txt").read_text(encoding="ascii"))
+    result = mini.outcome(state, exit_code, logs)
+    fingerprint = mini.request_fingerprint(logs, model, result)
+    served = logs / "served_model.txt"
+    served_model = served.read_text(encoding="utf-8") if served.exists() else None
+    if result == "completed" and not served_model:
+        raise ValueError(f"Missing served model for {key}")
     answer = record["answer"]
     if answer is not None and not isinstance(answer, str):
         raise ValueError(f"Invalid answer type for {key}")
-    expected = dict(task_id=key, agent="openhands", version=mini.VERSION, model=model,
+    expected = dict(outcome=result, served_model=served_model, reruns=0, task_id=key, agent="openhands", version=mini.VERSION, model=model,
                     prompt_sha256=hashlib.sha256(instruction.encode()).hexdigest(),
                     timeout_sec=900, completed=True, native_tool_calling=True, agent_state=state,
                     score=int(answer is not None and evaluate(answer, target)))
     for field, value in expected.items():
         if type(record[field]) is not type(value) or record[field] != value:
             raise ValueError(f"Original {field} mismatch for {key}")
-    return fingerprint
+    return fingerprint, execution_id(record['run_id']), served_model
 
 
 def audit_harbor(path, trial, instruction, model):
@@ -58,7 +80,10 @@ def audit_harbor(path, trial, instruction, model):
     if (multiplier != 1 or agent.get("override_timeout_sec") not in (None, 900)
             or (agent.get("max_timeout_sec") is not None and agent["max_timeout_sec"] < 900)):
         raise ValueError(f"Harbor timeout mismatch in {path}")
-    if (not trial.get("finished_at") or trial.get("exception_info") is not None
+    error = trial.get("exception_info")
+    if error is not None and (not isinstance(error, dict) or error.get("exception_type") not in GRADED_AGENT_ERRORS):
+        raise ValueError(f"Unexpected Harbor failure in {path}")
+    if (not trial.get("finished_at") or config.get("source_trial") is not None
             or trial.get("reward_valid") is not True
             or trial.get("verifier_environment_mode") != "separate"):
         raise ValueError(f"Incomplete Harbor trial in {path}")
@@ -67,6 +92,11 @@ def audit_harbor(path, trial, instruction, model):
         raise ValueError(f"Invalid Harbor reward in {path}")
     logs = path.parent / "agent"
     mini.check_events(logs / "sessions", instruction)
+    if error is not None and not any((logs / "completions").glob("*.json")):
+        # An interrupted first request has no completion. Keep the graded
+        # attempt and check for copied session events instead.
+        events = sorted((logs / "sessions").glob("*/events/*.json"))
+        return hashlib.sha256(b"".join(p.read_bytes() for p in events)).digest()
     return mini.check_native_call(logs / "completions", model)
 
 
@@ -80,27 +110,43 @@ def audit(pairs, source, model, smoke):
     tasks = {f"bbeh-mini-{i:04d}": rows[i - 1] for i in ids}
     trial_ids = set()
     fingerprints = set()
+    run_ids = set()
+    served_models = set()
     for original, job in pairs:
         if {p.stem for p in original.glob("*.json")} != tasks.keys():
             raise ValueError(f"Wrong original task set in {original}")
         seen = set()
+        original_id = None
+        job_id = execution_id(json.loads((job / "result.json").read_bytes())["id"])
         for path in job.glob("*/result.json"):
             trial = json.loads(path.read_bytes())
             name = trial["task_name"]
             key = name.removeprefix("google-deepmind/")
             if key == name or key not in tasks or key in seen or trial["id"] in trial_ids:
                 raise ValueError(f"Unexpected or duplicate Harbor trial in {path}")
+            if trial["config"]["job_id"] != job_id:
+                raise ValueError(f"Mixed Harbor runs in {job}")
             seen.add(key)
             trial_ids.add(trial["id"])
             row = tasks[key]
             instruction = mini.prompt(row)
-            left = audit_original(original, key, instruction, row["target"], evaluate, model)
+            left, run_id, served = audit_original(original, key, instruction, row["target"], evaluate, model)
+            if original_id is not None and run_id != original_id:
+                raise ValueError(f"Mixed original runs in {original}")
+            original_id = run_id
+            if served:
+                served_models.add(served)
+                if len(served_models) > 1:
+                    raise ValueError("Gateway changed served model across attempts")
             right = audit_harbor(path, trial, instruction, model)
             if left == right or left in fingerprints or right in fingerprints:
                 raise ValueError(f"Reused completion receipt for {key}")
             fingerprints.update((left, right))
         if seen != tasks.keys():
             raise ValueError(f"Missing Harbor trials in {job}")
+        if original_id == job_id or original_id in run_ids or job_id in run_ids:
+            raise ValueError("Reused run ID")
+        run_ids.update((original_id, job_id))
     return len(trial_ids)
 
 

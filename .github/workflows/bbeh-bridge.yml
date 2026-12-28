@@ -47,6 +47,8 @@ jobs:
           python3 upstream-parity/run_mini.py --source-dir raw --smoke
       - name: Build a clean OpenHands image with no benchmark data or credentials
         run: docker build --progress=plain -t bbeh-openhands:0.56.0 - < upstream-parity/Dockerfile
+      - name: Check the restricted transport with a mock endpoint
+        run: python3 upstream-parity/inference_test.py
       - name: Verify the agent entry point with networking disabled
         run: |
           set -euo pipefail
@@ -72,7 +74,7 @@ jobs:
           set -euo pipefail
           python -m pip install --disable-pip-version-check uv==0.11.18
           uv venv "$RUNNER_TEMP/harbor"
-          uv pip install --python "$RUNNER_TEMP/harbor/bin/python" harbor==0.28.0
+          uv pip install --python "$RUNNER_TEMP/harbor/bin/python" harbor==0.29.0
           # Only synthetic inputs and a hard-coded dummy key are used in this job.
           trap 'for f in standalone/openhands.txt jobs/offline/*/agent/openhands.txt jobs/offline/*/exception.txt; do if test -f "$f"; then tail -25 "$f"; fi; done' ERR
           cp -r generated/bbeh-mini-0164 fixture
@@ -83,7 +85,8 @@ jobs:
           root = Path("fixture")
           (root/"instruction.md").write_text(PROMPT)
           toml = root/"task.toml"
-          toml.write_text(toml.read_text().replace("[environment]","[environment]\nnetwork_mode = \"no-network\""))
+          import tomllib
+          assert tomllib.loads(toml.read_text())["agent"]["network_mode"] == "no-network"
           env = root/"environment"
           for filename in ["offline_fixture.py","run_mini.py"]:
               copy(Path("upstream-parity")/filename,env)
