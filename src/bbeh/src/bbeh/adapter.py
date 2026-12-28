@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import os
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -57,6 +59,23 @@ def _template(path: str) -> str:
     return (TEMPLATE / path).read_text(encoding="utf-8")
 
 
+def instruction(question: str) -> str:
+    """Preserve the raw question and append BBEH Appendix C and the artifact contract."""
+    return _template("instruction.md").replace("{input}", question)
+
+
+def _rename(source: Path, target: Path) -> None:
+    # On Windows a scanner may briefly hold a newly written file open.
+    for attempt in range(6):
+        try:
+            source.rename(target)
+            return
+        except PermissionError as exc:
+            if os.name != "nt" or exc.winerror not in (5, 32) or attempt == 5:
+                raise
+            time.sleep(0.05 * 2**attempt)
+
+
 class BBEHAdapter:
     def __init__(self, output_dir: Path, source_dir: Path | None = None):
         self.output_dir = output_dir
@@ -84,7 +103,7 @@ class BBEHAdapter:
             config = _template("task.toml").replace("{task_id}", task_id).replace("{family}", family)
             files = {
                 **common,
-                "instruction.md": _template("instruction.md").replace("{input}", example["input"]).encode(),
+                "instruction.md": instruction(example["input"]).encode(),
                 "task.toml": config.encode(),
                 "solution/target.txt": target,
                 "tests/target.txt": target,
@@ -116,10 +135,10 @@ class BBEHAdapter:
                     path.chmod(0o755)
             backup = Path(tmp) / "old"
             if dest.exists():
-                dest.rename(backup)
+                _rename(dest, backup)
             try:
-                staged.rename(dest)
+                _rename(staged, dest)
             except OSError:
                 if backup.exists():
-                    backup.rename(dest)
+                    _rename(backup, dest)
                 raise

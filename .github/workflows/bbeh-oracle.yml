@@ -34,7 +34,7 @@ jobs:
           git rev-parse HEAD > evidence/revision.txt
           python -m pip install --disable-pip-version-check uv==0.11.18
           uv venv "$RUNNER_TEMP/harbor"
-          uv pip install --python "$RUNNER_TEMP/harbor/bin/python" harbor==0.28.0
+          uv pip install --python "$RUNNER_TEMP/harbor/bin/python" harbor==0.29.0
           uv pip freeze --python "$RUNNER_TEMP/harbor/bin/python" > evidence/runner-freeze.txt
           "$RUNNER_TEMP/harbor/bin/harbor" --version
           docker version > evidence/docker.txt
@@ -56,6 +56,8 @@ jobs:
                   raise SystemExit(f'Duplicate task name {name}')
               if task['verifier']['environment_mode'] != 'separate':
                   raise SystemExit(f'{name} must use a separate verifier')
+              if task['agent']['network_mode'] != 'no-network':
+                  raise SystemExit(f'{name} must restrict agent networking')
               if '/workspace/answer.txt' not in task.get('artifacts', []):
                   raise SystemExit(f'Missing answer artifact for {name}')
               inventory[name] = dict(folder=file.parent.name, task_toml_sha256=hashlib.sha256(file.read_bytes()).hexdigest())
@@ -118,14 +120,14 @@ jobs:
                   'finished': bool(result.get('finished_at')),
                   'no_exception': result.get('exception_info') is None,
                   'separate_verifier': result.get('verifier_environment_mode') == 'separate',
-                  'answer_collected': bool(digest),
+                  'answer_collected': bool(digest) and answer.read_bytes() == (Path(os.environ['RUNNER_TEMP']) / 'bbeh' / inventory[name]['folder'] / 'solution' / 'target.txt').read_bytes(),
                   'reward_valid': result.get('reward_valid') is True,
                   'full_score': type(reward) in (float, int) and reward == 1 and actual == 1,
               }
               row.update(trial=directory.name, reward=reward, answer_sha256=digest,
                          ok=all(checks.values()), issue=', '.join(k for k,v in checks.items() if not v))
           passed = sum(r['ok'] for r in rows)
-          summary = f'BBEH Harbor 0.28.0 Docker Oracle: {passed}/460 verified'
+          summary = f'BBEH Harbor 0.29.0 Docker Oracle: {passed}/460 verified'
           report = {'passed': passed, 'expected': 460, 'errors': problems, 'tasks': rows}
           (evidence / 'oracle.json').write_text(json.dumps(report, indent=2) + '\n')
           lines = ['## ' + summary, '', *problems, '', '| Task | Reward | Checks |', '|---|---:|---|']
