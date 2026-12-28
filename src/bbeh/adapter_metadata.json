@@ -8,7 +8,7 @@
       {
         "split": "mini",
         "size": 460,
-        "harness": "None",
+        "harness": "llm",
         "supported_agents": [
           "None"
         ],

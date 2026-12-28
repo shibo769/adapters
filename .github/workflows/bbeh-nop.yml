@@ -34,7 +34,7 @@ jobs:
           git rev-parse HEAD > evidence/revision.txt
           python -m pip install --disable-pip-version-check uv==0.11.18
           uv venv "$RUNNER_TEMP/harbor"
-          uv pip install --python "$RUNNER_TEMP/harbor/bin/python" harbor==0.28.0
+          uv pip install --python "$RUNNER_TEMP/harbor/bin/python" harbor==0.29.0
           uv pip freeze --python "$RUNNER_TEMP/harbor/bin/python" > evidence/runner-freeze.txt
           "$RUNNER_TEMP/harbor/bin/harbor" --version
           docker version > evidence/docker.txt
