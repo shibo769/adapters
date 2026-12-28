@@ -70,6 +70,19 @@ class AuditTests(unittest.TestCase):
                 patch.object(mini, "selected", return_value=[1]):
             return audit_pairs.audit([(self.raw, self.job)], None, MODEL, True)
 
+    def test_first_pair_is_preliminary_and_uses_all_ids(self):
+        self.check()
+        pair = [(self.raw, self.job)]
+        with patch.object(mini, "source", return_value=([ROW] * 46, str.__eq__)), \
+                patch.object(mini, "selected", return_value=list(range(1, 47))):
+            with self.assertRaisesRegex(ValueError, "Wrong original task set"):
+                audit_pairs.audit(pair, None, MODEL, False, first_pair=True)
+            with self.assertRaisesRegex(ValueError, "three complete"):
+                audit_pairs.audit(pair, None, MODEL, False)
+        with patch.object(mini, "source", return_value=([ROW], str.__eq__)), \
+                patch.object(mini, "selected", return_value=[1]):
+            self.assertEqual(audit_pairs.audit(pair, None, MODEL, False, first_pair=True), 1)
+
     def test_valid_disagreement(self):
         self.assertEqual(self.check(), 1)
 

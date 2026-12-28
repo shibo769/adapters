@@ -2,6 +2,7 @@
 
 Use --source-dir BBEH --model openai/ID --pair raw/1 jobs/1 --pair raw/2 jobs/2
 --pair raw/3 jobs/3. For a five-task smoke check, pass --smoke and one pair.
+Use --first-pair for a preliminary check of one full pair before the last two runs.
 This reads private logs in place, does not contact an endpoint and never retries.
 """
 
@@ -100,9 +101,11 @@ def audit_harbor(path, trial, instruction, model):
     return mini.check_native_call(logs / "completions", model)
 
 
-def audit(pairs, source, model, smoke):
-    if len(pairs) != (1 if smoke else 3):
-        raise ValueError("Expected one smoke pair or three complete parity pairs")
+def audit(pairs, source, model, smoke, first_pair=False):
+    if smoke and first_pair:
+        raise ValueError("Smoke and first-pair checks are separate stages")
+    if len(pairs) != (1 if smoke or first_pair else 3):
+        raise ValueError("Expected a smoke pair, a first full pair or three complete parity pairs")
     if len({root.resolve() for pair in pairs for root in pair}) != len(pairs) * 2:
         raise ValueError("Run directories must be distinct")
     rows, evaluate = mini.source(source)
@@ -156,10 +159,13 @@ if __name__ == "__main__":
     parser.add_argument("--model", required=True, help="Exact LiteLLM model ID, including provider")
     parser.add_argument("--pair", type=Path, nargs=2, action="append", required=True,
                         metavar=("ORIGINAL", "HARBOR"))
-    parser.add_argument("--smoke", action="store_true")
+    stage = parser.add_mutually_exclusive_group()
+    stage.add_argument("--smoke", action="store_true")
+    stage.add_argument("--first-pair", action="store_true", help="Preliminary audit of the first full pair only")
     args = parser.parse_args()
     try:
-        count = audit(args.pair, args.source_dir, args.model, args.smoke)
+        count = audit(args.pair, args.source_dir, args.model, args.smoke, args.first_pair)
     except (KeyError, OSError, ValueError, TypeError, AttributeError, IndexError) as exc:
         parser.error(str(exc))
-    print(f"Checked {count} matched pairs of trial receipts.")
+    label = "smoke" if args.smoke else "preliminary" if args.first_pair else "final"
+    print(f"Checked {count} matched pairs of trial receipts ({label}).")

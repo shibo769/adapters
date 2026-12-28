@@ -25,13 +25,21 @@ jobs:
           from pathlib import Path
           import run_mini
           from hashlib import sha256
-          from urllib.request import urlopen
+          from urllib.error import HTTPError
+          import time
           import re
           root = Path('raw')
           for key in HASHES:
               dest=root/key
               dest.parent.mkdir(parents=True,exist_ok=True)
-              dest.write_bytes(fetch(key,None))
+              for delay in (1, 3, 9, None):
+                  try:
+                      dest.write_bytes(fetch(key, None))
+                      break
+                  except HTTPError as exc:
+                      if delay is None or exc.code not in (429, 500, 502, 503, 504):
+                          raise
+                      time.sleep(delay)
           rows, grade = run_mini.source(root)
           generated = Path('generated')
           ids = BBEHAdapter(generated,root).run()
@@ -66,10 +74,10 @@ jobs:
         env:
           HARBOR_TELEMETRY: "0"
           LITELLM_LOCAL_MODEL_COST_MAP: "True"
-          LLM_MODEL: openai/gpt-4o-mini
+          LLM_MODEL: openai/deepseek-v4.1-flash
           LLM_API_KEY: offline-fixture
           LLM_BASE_URL: http://127.0.0.1:18765/v1
-          PYTHONPATH: upstream-parity
+          PYTHONPATH: upstream-parity:src/bbeh/src:src/bbeh/scripts
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check uv==0.11.18
@@ -77,6 +85,8 @@ jobs:
           uv pip install --python "$RUNNER_TEMP/harbor/bin/python" harbor==0.29.0
           # Only synthetic inputs and a hard-coded dummy key are used in this job.
           trap 'for f in standalone/openhands.txt jobs/offline/*/agent/openhands.txt jobs/offline/*/exception.txt; do if test -f "$f"; then tail -25 "$f"; fi; done' ERR
+          # Only change the synthetic responder. This local alias has no account or live provider.
+          sed -i 's/gpt-4o-mini/deepseek-v4.1-flash/g; s/"model": req\["model"\]/"model": "fixture-served-v1"/' upstream-parity/offline_fixture.py
           cp -r generated/bbeh-mini-0164 fixture
           python - <<'PY'
           from pathlib import Path
@@ -105,7 +115,7 @@ jobs:
           print("Standalone launcher passed the offline fixture.")
           PY
           "$RUNNER_TEMP/harbor/bin/harbor" run --yes --env docker --agent openhands \
-            --agent-kwarg skip_install=true --model "$LLM_MODEL" --api-key-name LLM_API_KEY \
+            --agent-kwarg skip_install=true --agent-kwarg version=0.56.0 --model "$LLM_MODEL" --api-key-name LLM_API_KEY \
             --base-url "$LLM_BASE_URL" --path fixture --n-concurrent 1 --max-retries 0 \
             --jobs-dir "$PWD/jobs" --job-name offline --quiet
           python - <<'PY'
@@ -127,4 +137,35 @@ jobs:
           audit_harbor(path, trial, PROMPT, MODEL)
           assert trial["verifier_result"]["rewards"]["reward"] == 0
           print("Both launchers verified with the same synthetic prompt. No BBEH scores produced.")
+          from unittest.mock import patch
+          import score_run
+          import bbeh.parity
+          import hashlib
+          def read_request(folder):
+              item, = (folder / "completions").glob("*.json")
+              data = json.loads(item.read_bytes())
+              print("Recorded fields", sorted(data), sorted(data["kwargs"]))
+              print("Gateway response type", type(data.get("response")).__name__)
+              print("Gateway model in synthetic log", data["response"]["model"])
+              tools = data["kwargs"]["tools"]
+              messages = data.get("messages") or data["kwargs"]["messages"]
+              assert messages[0]["role"] == "system"
+              return messages[0]["content"], tools
+          first = read_request(Path("standalone"))
+          second = read_request(logs)
+          print("System prompts equal", first[0] == second[0], "Tool sets equal", first[1] == second[1])
+          settings = dict(endpoint="loopback", temperature=0.0, top_p=1.0, max_output_tokens=4096,
+                          max_iterations=100, timeout_sec=900, native_tool_calling=True, reasoning_effort=None,
+                          working_dir="/workspace", system_prompt_sha256=hashlib.sha256(first[0].encode()).hexdigest(),
+                          tools_sha256=hashlib.sha256(json.dumps(first[1], sort_keys=True,
+                              separators=(",", ":"), ensure_ascii=False).encode()).hexdigest())
+          profile = dict(side="harbor", driver_revision="0.29.0", agent="openhands", agent_version="0.56.0",
+                         model=MODEL, served_model="fixture-served-v1", settings=settings)
+          key = trial["task_name"].removeprefix("google-deepmind/")
+          # One synthetic receipt only. Do not change the production 46-row requirement.
+          with patch.object(score_run, "select", return_value=[key]), patch.object(bbeh.parity, "select", return_value=[key]):
+              rec = score_run.harbor_scores(Path("jobs/offline"), profile)
+              assert rec["scores"] == {key: 0}
+          print("Real Harbor job and trial metadata passed the receipt checks.")
+          assert first == second, "OpenHands request templates differ"
           PY

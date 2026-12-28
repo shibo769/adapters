@@ -1,34 +1,44 @@
 """Summarize paired BBEH-Mini run files. No agents or network calls.
 
-python compare.py original/ harbor/ --ids bbeh-mini-0001 bbeh-mini-0002 ...
+uv run python scripts/compare.py original/ harbor/ --ids bbeh-mini-0001 bbeh-mini-0002 ...
 Alternatively, use --manifest ids.json with a JSON array of task IDs.
 Use the same three filenames in both directories, one JSON object per run.
-Values must be binary grades from the respective evaluators. Units are fractions.
+Use score_run.py to generate each {manifest, scores} file. Units are fractions.
 """
 
 import argparse
 import json
 import math
-import re
 from pathlib import Path
 from statistics import mean, stdev
 
-
-def unique_keys(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate task key")
-    return result
+from bbeh.adapter import select
+from bbeh.parity import check_manifest, read_json, require_match
 
 
-def load_runs(directory, ids):
+def load_runs(directory, ids, side):
     paths = sorted(directory.glob("*.json"))
     if len(paths) != 3:
         raise ValueError(f"{directory} must contain exactly three JSON files")
     runs = {}
+    identity = None
+    executions = {}
+    seen = set()
     for path in paths:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
+            run = read_json(path)
+            if not isinstance(run, dict) or run.keys() != {"manifest", "scores"}:
+                raise ValueError("expected {manifest, scores} from score_run.py")
+            profile, run_id, reruns = check_manifest(run["manifest"], side, ids)
+            if run_id in seen:
+                raise ValueError(f"Duplicate {side} run_id {run_id}")
+            seen.add(run_id)
+            if identity is None:
+                identity = profile
+            else:
+                for field in identity:
+                    require_match(profile[field], identity[field], field)
+            data = run["scores"]
         except ValueError as exc:
             raise ValueError(f"{path}: {exc}") from exc
         if not isinstance(data, dict) or set(data) != set(ids):
@@ -37,17 +47,25 @@ def load_runs(directory, ids):
             if type(score) not in (int, float) or score not in (0, 1):
                 raise ValueError(f"{path}: nonbinary grade for {task}")
         runs[path.name] = data
-    return runs
+        executions[path.name] = {
+            "run_id": run_id, "attempted": len(data) + reruns, "scored": len(data), "reruns": reruns,
+        }
+    return runs, identity, executions
 
 
 def summarize(original, harbor, ids):
-    if not isinstance(ids, list) or not ids or any(
-        not isinstance(t, str) or not re.fullmatch(r"bbeh-mini-[0-9]{4}", t) for t in ids
-    ):
-        raise ValueError("expected a nonempty list of bbeh-mini-NNNN task IDs")
-    if len(set(ids)) != len(ids):
-        raise ValueError("duplicate task ID in manifest")
-    left, right = load_runs(original, ids), load_runs(harbor, ids)
+    if (not isinstance(ids, list) or not all(isinstance(key, str) for key in ids)
+            or sorted(ids) != sorted(select("parity"))):
+        raise ValueError("expected exactly the pinned 46 BBEH Mini parity IDs")
+    left, original_profile, original_executions = load_runs(original, ids, "original")
+    right, harbor_profile, harbor_executions = load_runs(harbor, ids, "harbor")
+    original_ids = {row["run_id"] for row in original_executions.values()}
+    if any(row["run_id"] in original_ids for row in harbor_executions.values()):
+        raise ValueError("Duplicate run_id across evaluation sides")
+    # Each side has one pinned driver. Only the driver and the side can differ.
+    common = {k: v for k, v in original_profile.items() if k not in ("driver_revision", "side")}
+    for field, value in common.items():
+        require_match(harbor_profile[field], value, field)
     if left.keys() != right.keys():
         raise ValueError("pair runs by identical filenames in original and harbor")
     names = sorted(left)
@@ -55,8 +73,12 @@ def summarize(original, harbor, ids):
     discordance = {t: [n for n in names if left[n][t] != right[n][t]] for t in ids}
     return {
         "metric": "micro_accuracy",
+        "experiment": common,
+        "driver_revisions": {"original": original_profile["driver_revision"],
+                             "harbor": harbor_profile["driver_revision"]},
         "tasks_per_run": len(ids),
         "run_order": names,
+        "executions": {"original": original_executions, "harbor": harbor_executions},
         "original_runs": a,
         "harbor_runs": b,
         "original": {"mean": mean(a), "sample_sem": stdev(a) / math.sqrt(len(a))},
@@ -79,7 +101,7 @@ def main():
     try:
         if args.original.samefile(args.harbor):
             parser.error("provide separate original and harbor directories")
-        ids = args.ids if args.ids else json.loads(args.manifest.read_text(encoding="utf-8"))
+        ids = args.ids if args.ids else read_json(args.manifest)
         print(json.dumps(summarize(args.original, args.harbor, ids), indent=2, allow_nan=False))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
